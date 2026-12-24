@@ -1,0 +1,296 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Transport\Tests;
+
+use PHPUnit\Framework\TestCase;
+use React\EventLoop\StreamSelectLoop;
+use Throwable;
+use Valgorithms\Rigmesh\Protocol\Dto\IceCandidate;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\TransportInterface;
+use Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer;
+use Valgorithms\Rigmesh\Transport\Wan\RelayedTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\RelayPeerEndpoint;
+use Valgorithms\Rigmesh\Transport\Wan\StunClient;
+use Valgorithms\Rigmesh\Transport\Wan\StunCodec;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
+use Valgorithms\Rigmesh\Transport\Wan\WanConnector;
+
+final class WanTransportTest extends TestCase
+{
+    public function testStunCodecRoundTripIpv4Ipv6AndFallback(): void
+    {
+        $txId = random_bytes(12);
+        $req = StunCodec::encodeBindingRequest($txId);
+        self::assertTrue(StunCodec::isBindingRequest($req));
+
+        $xorV4 = StunCodec::encodeBindingResponse($txId, '203.0.113.19', 54321, useXor: true);
+        $decodedV4 = StunCodec::decode($xorV4);
+        self::assertSame(StunCodec::TYPE_BINDING_RESPONSE, $decodedV4['type']);
+        self::assertSame($txId, $decodedV4['transaction_id']);
+        self::assertSame('203.0.113.19', $decodedV4['mapped_address']);
+        self::assertSame(54321, $decodedV4['mapped_port']);
+        self::assertTrue($decodedV4['is_xor']);
+
+        $plainV4 = StunCodec::encodeBindingResponse($txId, '198.51.100.7', 40000, useXor: false);
+        $decodedPlain = StunCodec::decode($plainV4);
+        self::assertSame('198.51.100.7', $decodedPlain['mapped_address']);
+        self::assertSame(40000, $decodedPlain['mapped_port']);
+        self::assertFalse($decodedPlain['is_xor']);
+
+        $xorV6 = StunCodec::encodeBindingResponse($txId, '2001:db8::1', 51820, useXor: true);
+        $decodedV6 = StunCodec::decode($xorV6);
+        self::assertSame('2001:db8::1', $decodedV6['mapped_address']);
+        self::assertSame(51820, $decodedV6['mapped_port']);
+        self::assertTrue($decodedV6['is_xor']);
+    }
+
+    public function testUdpStunDiscoveryRpcDatagramUntrustedAndLiveRevocation(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $rogueId = DeviceIdentity::generate();
+
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::StreamView, CapabilityScope::InputGamepad]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::StreamView]);
+
+        $receivedDatagrams = [];
+        $server = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static fn (Frame $req): Frame => new Frame(['op' => 'pong'], strtoupper($req->payload)),
+            $loop,
+            null,
+            static function (string $payload, string $peerId) use (&$receivedDatagrams): void {
+                $receivedDatagrams[] = [$peerId, $payload];
+            },
+            enableStunResponder: true,
+        );
+        $addr = $server->listen('127.0.0.1:0');
+
+        $stunResult = null;
+        $rpcReply = null;
+        $rogueError = null;
+        $serverPushed = [];
+        $postRevokeReply = null;
+
+        $stunClient = new StunClient($loop);
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+        $client->onDatagram(static function (string $payload) use (&$serverPushed): void {
+            $serverPushed[] = $payload;
+        });
+        $rogueClient = new UdpTransportClient($addr, $rogueId, $clientTrust, 1.0, $loop);
+
+        $stunClient->discover($addr, 1.0)->then(static function (array $res) use (&$stunResult): void {
+            $stunResult = $res;
+        });
+
+        $client->sendFrame(new Frame(['op' => 'ping'], 'hello-wan'))->then(
+            static function (Frame $f) use (&$rpcReply, $client, $server, $serverTrust, $clientId, &$postRevokeReply, $loop): void {
+                $rpcReply = $f;
+                $client->sendDatagram('input-gamepad-state-1');
+                foreach ($server->activeSessionTokens() as $token) {
+                    $server->sendDatagram($token, 'video-slice-1');
+                }
+                $loop->addTimer(0.1, static function () use ($serverTrust, $clientId, $client, &$postRevokeReply): void {
+                    $serverTrust->revoke($clientId->peerId);
+                    $client->sendFrame(new Frame(['op' => 'ping'], 'after-revoke'))->then(
+                        static function (Frame $r) use (&$postRevokeReply): void {
+                            $postRevokeReply = $r->payload;
+                        },
+                        static function (Throwable $_): void {
+                        },
+                    );
+                });
+            },
+        );
+
+        $rogueClient->sendFrame(new Frame(['op' => 'ping'], 'nope'))->then(
+            null,
+            static function (Throwable $e) use (&$rogueError): void {
+                $rogueError = $e->getMessage();
+            },
+        );
+
+        $loop->addTimer(0.45, static function () use ($client, $rogueClient, $server, $loop): void {
+            $client->close();
+            $rogueClient->close();
+            $server->close();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertIsArray($stunResult);
+        self::assertSame('127.0.0.1', $stunResult['address']);
+        self::assertGreaterThan(0, $stunResult['port']);
+        self::assertInstanceOf(Frame::class, $rpcReply);
+        self::assertSame('HELLO-WAN', $rpcReply->payload);
+        self::assertSame(NetworkScope::WanDirect, $client->linkInfo()->networkScope);
+        self::assertSame([[$clientId->peerId, 'input-gamepad-state-1']], $receivedDatagrams);
+        self::assertSame(['video-slice-1'], $serverPushed);
+        self::assertIsString($rogueError);
+        self::assertStringContainsString('not trusted', $rogueError);
+        self::assertNull($postRevokeReply);
+    }
+
+    public function testBlindRelayEndToEndEncryptionAndZeroPlaintextExposure(): void
+    {
+        $loop = new StreamSelectLoop();
+        $hostId = DeviceIdentity::generate();
+        $guestId = DeviceIdentity::generate();
+        $secretPayload = 'top-secret-wan-payload-987654';
+        $secretReply = 'host-confidential-reply-123456';
+
+        $hostTrust = new TrustStore();
+        $hostTrust->trust($guestId->publicKey, 'guest', [CapabilityScope::StreamView]);
+        $guestTrust = new TrustStore();
+        $guestTrust->trust($hostId->publicKey, 'host', [CapabilityScope::StreamView]);
+
+        $observedPayloads = [];
+        $relay = new BlindRelayServer(null, $loop, null, static function (string $from, string $to, string $opaque) use (&$observedPayloads): void {
+            $observedPayloads[] = $opaque;
+        });
+        $relayUri = $relay->listen('127.0.0.1:0');
+
+        $hostEndpoint = new RelayPeerEndpoint(
+            $relayUri,
+            $hostId,
+            $hostTrust,
+            static fn (Frame $req): Frame => new Frame(['op' => 'ok', 'seen' => $req->payload], $secretReply),
+            3.0,
+            $loop,
+        );
+
+        $replyFrame = null;
+        $fetchedCandidates = null;
+        $candidate = new IceCandidate('c1', 'srflx', 'udp', '127.0.0.1', 59999, priority: 120);
+
+        $hostEndpoint->connect([$candidate])->then(static function () use ($hostEndpoint, $hostId, $guestId, $guestTrust, $relayUri, $secretPayload, $loop, &$replyFrame, &$fetchedCandidates): void {
+            $guestProbe = new RelayPeerEndpoint($relayUri, $guestId, $guestTrust, static fn (Frame $f): Frame => $f, 3.0, $loop);
+            $guestProbe->connect()->then(static function () use ($guestProbe, $hostId, &$fetchedCandidates): void {
+                $guestProbe->getCandidates($hostId->peerId)->then(static function (array $list) use ($guestProbe, &$fetchedCandidates): void {
+                    $fetchedCandidates = $list;
+                    $guestProbe->close();
+                });
+            });
+
+            $client = new RelayedTransportClient($relayUri, $hostId->peerId, $guestId, $guestTrust, 3.0, $loop);
+            $client->sendFrame(new Frame(['op' => 'echo'], $secretPayload))->then(static function (Frame $f) use (&$replyFrame): void {
+                $replyFrame = $f;
+            });
+        });
+
+        $loop->addTimer(0.45, static function () use ($hostEndpoint, $relay, $loop): void {
+            $hostEndpoint->close();
+            $relay->close();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertIsArray($fetchedCandidates);
+        self::assertCount(1, $fetchedCandidates);
+        self::assertSame(59999, $fetchedCandidates[0]->port);
+        self::assertInstanceOf(Frame::class, $replyFrame);
+        self::assertSame($secretReply, $replyFrame->payload);
+        self::assertNotEmpty($observedPayloads);
+        foreach ($observedPayloads as $opaque) {
+            self::assertStringNotContainsString($secretPayload, $opaque);
+            self::assertStringNotContainsString($secretReply, $opaque);
+        }
+    }
+
+    public function testWanConnectorPrefersDirectUdpAndFallsBackToRelay(): void
+    {
+        $loop = new StreamSelectLoop();
+        $hostId = DeviceIdentity::generate();
+        $guestId = DeviceIdentity::generate();
+        $hostTrust = new TrustStore();
+        $hostTrust->trust($guestId->publicKey, 'guest', [CapabilityScope::StreamView]);
+        $guestTrust = new TrustStore();
+        $guestTrust->trust($hostId->publicKey, 'host', [CapabilityScope::StreamView]);
+
+        $udpServer = new UdpTransportServer(
+            $hostId,
+            $hostTrust,
+            static fn (Frame $f): Frame => new Frame(['via' => 'udp'], $f->payload),
+            $loop,
+        );
+        $udpAddr = $udpServer->listen('127.0.0.1:0');
+        [$udpHost, $udpPort] = StunCodec::splitHostPort($udpAddr);
+
+        $relay = new BlindRelayServer(null, $loop);
+        $relayUri = $relay->listen('127.0.0.1:0');
+        $hostRelay = new RelayPeerEndpoint(
+            $relayUri,
+            $hostId,
+            $hostTrust,
+            static fn (Frame $f): Frame => new Frame(['via' => 'relay'], $f->payload),
+            3.0,
+            $loop,
+        );
+
+        $directReply = null;
+        $directScope = null;
+        $fallbackReply = null;
+        $fallbackScope = null;
+
+        $connector = new WanConnector($guestId, $guestTrust, $loop);
+
+        $hostRelay->connect()->then(static function () use ($connector, $hostId, $relayUri, $udpHost, $udpPort, &$directReply, &$directScope, &$fallbackReply, &$fallbackScope): void {
+            // 1) Reachable direct UDP candidate wins
+            $goodCand = new IceCandidate('udp-good', 'host', 'udp', $udpHost, $udpPort, priority: 200);
+            $connector->connect([$goodCand], $hostId->peerId, $relayUri, 0.3, 2.0)->then(
+                static function (TransportInterface $t) use ($connector, &$directReply, &$directScope): void {
+                    $directScope = $connector->lastMetrics()?->networkScope;
+                    $t->sendFrame(new Frame(['op' => 'ping'], 'd1'))->then(static function (Frame $r) use ($t, &$directReply): void {
+                        $directReply = $r;
+                        $t->close();
+                    });
+                },
+            );
+
+            // 2) Unreachable UDP candidate falls back to blind relay
+            $deadServer = @stream_socket_server('udp://127.0.0.1:0', $e1, $e2, STREAM_SERVER_BIND);
+            $deadAddr = is_resource($deadServer) ? (string) stream_socket_get_name($deadServer, false) : '127.0.0.1:1';
+            if (is_resource($deadServer)) {
+                fclose($deadServer);
+            }
+            [$deadHost, $deadPort] = StunCodec::splitHostPort($deadAddr);
+            $deadCand = new IceCandidate('udp-dead', 'srflx', 'udp', $deadHost, $deadPort, priority: 100);
+            $connector->connect([$deadCand], $hostId->peerId, $relayUri, 0.15, 2.0)->then(
+                static function (TransportInterface $t) use (&$fallbackReply, &$fallbackScope): void {
+                    $fallbackScope = $t->linkInfo()->networkScope;
+                    $t->sendFrame(new Frame(['op' => 'ping'], 'r1'))->then(static function (Frame $r) use ($t, &$fallbackReply): void {
+                        $fallbackReply = $r;
+                        $t->close();
+                    });
+                },
+            );
+        });
+
+        $loop->addTimer(0.6, static function () use ($hostRelay, $udpServer, $relay, $loop): void {
+            $hostRelay->close();
+            $udpServer->close();
+            $relay->close();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertSame(NetworkScope::WanDirect, $directScope);
+        self::assertInstanceOf(Frame::class, $directReply);
+        self::assertSame('udp', $directReply->header['via']);
+        self::assertSame(NetworkScope::WanRelayed, $fallbackScope);
+        self::assertInstanceOf(Frame::class, $fallbackReply);
+        self::assertSame('relay', $fallbackReply->header['via']);
+    }
+}
