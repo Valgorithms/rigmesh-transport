@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Transport;
 
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
@@ -25,6 +26,7 @@ final readonly class LinkInfo
         public Provenance $provenance = Provenance::Measured,
         public OsEnvironment $osEnv = OsEnvironment::Unknown,
         public ?string $label = null,
+        public NetworkScope $networkScope = NetworkScope::Lan,
     ) {
     }
 
@@ -46,6 +48,7 @@ final readonly class LinkInfo
             'rssi_dbm' => $this->rssiDbm,
             'provenance' => $this->provenance->value,
             'os_env' => $this->osEnv->value,
+            'network_scope' => $this->networkScope->value,
         ]);
     }
 }
