@@ -293,4 +293,67 @@ final class WanTransportTest extends TestCase
         self::assertInstanceOf(Frame::class, $fallbackReply);
         self::assertSame('relay', $fallbackReply->header['via']);
     }
+
+    public function testUdpSocketBuffersHandleLargeKeyframeBurstWithoutDrop(): void
+    {
+        if (function_exists('socket_import_stream')) {
+            $raw = @stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
+            self::assertIsResource($raw);
+            $sizes = UdpTransportServer::configureSocketBuffers($raw);
+            fclose($raw);
+            self::assertNotNull($sizes['rcvbuf']);
+            self::assertGreaterThan(65_536, $sizes['rcvbuf']);
+        }
+
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::Observe]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::Observe]);
+
+        $server = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static fn (Frame $f): Frame => new Frame(['ok' => true]),
+            $loop,
+        );
+        $addr = $server->listen('127.0.0.1:0');
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 3.0, $loop);
+
+        $received = 0;
+        $total = 105;
+        $client->onDatagram(static function (string $payload) use (&$received, $total, $loop): void {
+            if (strlen($payload) === 1170) {
+                $received++;
+                if ($received >= $total) {
+                    $loop->stop();
+                }
+            }
+        });
+
+        $loop->addTimer(3.0, static function () use ($loop): void {
+            $loop->stop();
+        });
+
+        $client->sendFrame(new Frame(['op' => 'ping']))->then(
+            static function () use ($server, $total): void {
+                $tokens = $server->activeSessionTokens();
+                if ($tokens === []) {
+                    return;
+                }
+                $chunk = str_repeat('K', 1170);
+                for ($i = 0; $i < $total; $i++) {
+                    $server->sendDatagram($tokens[0], $chunk);
+                }
+            },
+        );
+
+        $loop->run();
+        $client->close();
+        $server->close();
+
+        self::assertSame($total, $received, "Expected all {$total} burst datagrams (~123 KB keyframe) to arrive without UDP buffer drop.");
+    }
 }
