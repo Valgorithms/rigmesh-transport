@@ -37,6 +37,10 @@ final class UdpTransportClient implements TransportInterface
     private readonly FrameCodec $codec;
     private readonly string $targetEndpoint;
     private ?Socket $socket = null;
+
+    /** @var resource|null */
+    private $rawResource = null;
+
     private ?SecureSession $session = null;
     private ?string $sessionToken = null;
     private ?SessionHandshake $pendingHandshake = null;
@@ -173,6 +177,11 @@ final class UdpTransportClient implements TransportInterface
                 throw new RuntimeException('UDP session closed before sending datagram.');
             }
             $packet = chr(UdpTransportServer::PKT_DATAGRAM) . $this->sessionToken . $this->session->encrypt($payload);
+            if (is_resource($this->rawResource)) {
+                @stream_socket_sendto($this->rawResource, $packet, 0, $this->targetEndpoint);
+
+                return;
+            }
             $this->socket->send($packet, $this->targetEndpoint);
         });
     }
@@ -201,6 +210,7 @@ final class UdpTransportClient implements TransportInterface
         $this->session = null;
         $this->sessionToken = null;
         $this->pendingHandshake = null;
+        $this->rawResource = null;
         if ($this->socket !== null) {
             $this->socket->close();
             $this->socket = null;
@@ -258,6 +268,8 @@ final class UdpTransportClient implements TransportInterface
             throw new RuntimeException("Unable to bind UDP client socket: {$errstr} ({$errno})");
         }
         UdpTransportServer::configureSocketBuffers($resource);
+        @stream_set_blocking($resource, false);
+        $this->rawResource = $resource;
 
         $socket = new Socket($this->loop, $resource);
         $socket->on('message', function (string $data): void {

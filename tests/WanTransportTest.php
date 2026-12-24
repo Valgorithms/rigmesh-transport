@@ -456,4 +456,58 @@ final class WanTransportTest extends TestCase
         $client2->close();
         $server2->close();
     }
+
+    public function testClientDirectSendDatagramBurstWithConcurrentRpc(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::Observe]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::Observe]);
+
+        $received = 0;
+        $total = 50;
+        $rpcOk = false;
+
+        $server = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static fn (Frame $f): Frame => new Frame(['ok' => true]),
+            $loop,
+            null,
+            static function (string $payload) use (&$received): void {
+                if (strlen($payload) === 32) {
+                    $received++;
+                }
+            },
+        );
+        $addr = $server->listen('127.0.0.1:0');
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+
+        $loop->addTimer(2.0, static fn () => $loop->stop());
+
+        $client->sendFrame(new Frame(['op' => 'handshake']))->then(
+            static function () use ($client, $total, &$rpcOk, $loop): void {
+                $dgram = str_repeat('H', 32);
+                for ($i = 0; $i < $total; $i++) {
+                    $client->sendDatagram($dgram);
+                }
+                $client->sendFrame(new Frame(['op' => 'ping']))->then(
+                    static function (Frame $reply) use (&$rpcOk, $loop): void {
+                        $rpcOk = (($reply->header['ok'] ?? false) === true);
+                        $loop->addTimer(0.15, static fn () => $loop->stop());
+                    },
+                );
+            },
+        );
+
+        $loop->run();
+        $client->close();
+        $server->close();
+
+        self::assertSame($total, $received);
+        self::assertTrue($rpcOk);
+    }
 }
