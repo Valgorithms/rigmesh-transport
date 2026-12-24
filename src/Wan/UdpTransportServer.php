@@ -36,10 +36,16 @@ final class UdpTransportServer
     public const int PKT_PROBE_ACK = 0x04;
     public const int PKT_DATAGRAM = 0x05;
     public const int DEFAULT_SOCKET_BUFFER_BYTES = 4_194_304;
+    public const int DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 90;
 
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
     private ?Socket $socket = null;
+
+    /** @var resource|null */
+    private $rawResource = null;
+
+    private ?string $currentRequestSessionToken = null;
 
     /** @var callable(Frame, string): (Frame|PromiseInterface<Frame>) */
     private $handler;
@@ -47,7 +53,7 @@ final class UdpTransportServer
     /** @var (callable(string, string): void)|null */
     private $datagramHandler;
 
-    /** @var array<string, array{session: SecureSession, peer_address: string}> tokenHex => state */
+    /** @var array<string, array{session: SecureSession, peer_address: string, last_activity_unix: int}> tokenHex => state */
     private array $sessions = [];
 
     /**
@@ -111,6 +117,8 @@ final class UdpTransportServer
             throw new RuntimeException("Unable to bind UDP server socket: {$errstr} ({$errno})");
         }
         self::configureSocketBuffers($resource);
+        @stream_set_blocking($resource, false);
+        $this->rawResource = $resource;
 
         $socket = new Socket($this->loop, $resource);
         $socket->on('message', function (string $data, string $peerAddress): void {
@@ -148,9 +156,46 @@ final class UdpTransportServer
         }
 
         $packet = chr(self::PKT_DATAGRAM) . $sessionToken . $entry['session']->encrypt($payload);
+        if (is_resource($this->rawResource)) {
+            $written = @stream_socket_sendto($this->rawResource, $packet, 0, $entry['peer_address']);
+
+            return is_int($written) && $written > 0;
+        }
         $this->socket->send($packet, $entry['peer_address']);
 
         return true;
+    }
+
+    /**
+     * Return the raw 16-byte UDP session token of the currently executing synchronous RPC handler.
+     */
+    public function currentRequestSessionToken(): ?string
+    {
+        return $this->currentRequestSessionToken;
+    }
+
+    public function removeSession(string $sessionToken): void
+    {
+        unset($this->sessions[bin2hex($sessionToken)]);
+    }
+
+    public function pruneStaleSessions(
+        int $maxIdleSeconds = self::DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
+        ?int $nowUnix = null,
+    ): int {
+        $now = $nowUnix ?? time();
+        $removed = 0;
+        foreach ($this->sessions as $tokenHex => $entry) {
+            if (
+                !$this->trustStore->isTrusted($entry['session']->remotePeerId)
+                || ($now - $entry['last_activity_unix']) > $maxIdleSeconds
+            ) {
+                unset($this->sessions[$tokenHex]);
+                $removed++;
+            }
+        }
+
+        return $removed;
     }
 
     /**
@@ -174,6 +219,8 @@ final class UdpTransportServer
     public function close(): void
     {
         $this->sessions = [];
+        $this->rawResource = null;
+        $this->currentRequestSessionToken = null;
         if ($this->socket !== null) {
             $this->socket->close();
             $this->socket = null;
@@ -243,6 +290,7 @@ final class UdpTransportServer
 
         // Update observed peer address only after AEAD authentication succeeds (NAT rebinding safe).
         $this->sessions[$tokenKey]['peer_address'] = $peerAddress;
+        $this->sessions[$tokenKey]['last_activity_unix'] = time();
 
         if ($type === self::PKT_DATAGRAM) {
             if ($this->datagramHandler !== null) {
@@ -261,10 +309,17 @@ final class UdpTransportServer
         $reqId = $innerFrame->header['req_id'] ?? null;
         $remotePeerId = $session->remotePeerId;
 
-        FrameExchange::invoke(
-            fn (Frame $f) => ($this->handler)($f, $remotePeerId),
-            $innerFrame,
-        )->then(
+        try {
+            $this->currentRequestSessionToken = $token;
+            $promise = FrameExchange::invoke(
+                fn (Frame $f) => ($this->handler)($f, $remotePeerId),
+                $innerFrame,
+            );
+        } finally {
+            $this->currentRequestSessionToken = null;
+        }
+
+        $promise->then(
             function (Frame $reply) use ($token, $tokenKey, $session, $reqId): void {
                 if ($this->socket === null || !isset($this->sessions[$tokenKey])) {
                     return;
@@ -313,12 +368,14 @@ final class UdpTransportServer
             if (!is_array($clientHello)) {
                 throw new RuntimeException('Missing client_hello in UDP handshake.');
             }
+            $this->pruneStaleSessions();
             $handshake = new SessionHandshake($this->identity, $this->trustStore, isServer: true);
             $session = $handshake->complete($clientHello, allowOutOfOrderWindow: true);
             $token = random_bytes(16);
             $this->sessions[bin2hex($token)] = [
                 'session' => $session,
                 'peer_address' => $peerAddress,
+                'last_activity_unix' => time(),
             ];
             $reply = json_encode([
                 'server_hello' => $handshake->createHello(),

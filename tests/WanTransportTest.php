@@ -356,4 +356,104 @@ final class WanTransportTest extends TestCase
 
         self::assertSame($total, $received, "Expected all {$total} burst datagrams (~123 KB keyframe) to arrive without UDP buffer drop.");
     }
+
+    public function testUdpServerTracksRequestTokenDirectSendAndPrunesStaleSessions(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::Observe]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::Observe]);
+
+        $capturedToken = null;
+        /** @var UdpTransportServer|null $server */
+        $server = null;
+        $server = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static function (Frame $f) use (&$server, &$capturedToken): Frame {
+                if (($f->header['op'] ?? '') === 'get_token') {
+                    $capturedToken = $server?->currentRequestSessionToken();
+                }
+
+                return new Frame(['ok' => true, 'op' => $f->header['op'] ?? '']);
+            },
+            $loop,
+        );
+        $addr = $server->listen('127.0.0.1:0');
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+
+        $received = 0;
+        $total = 200;
+        $rpcAfterBurstOk = false;
+        $client->onDatagram(static function (string $payload) use (&$received): void {
+            if (strlen($payload) === 1170) {
+                $received++;
+            }
+        });
+
+        $loop->addTimer(2.5, static function () use ($loop): void {
+            $loop->stop();
+        });
+
+        $client->sendFrame(new Frame(['op' => 'get_token']))->then(
+            static function () use ($server, $client, &$capturedToken, $total, &$rpcAfterBurstOk, $loop): void {
+                if (!is_string($capturedToken)) {
+                    return;
+                }
+                $chunk = str_repeat('F', 1170);
+                for ($i = 0; $i < $total; $i++) {
+                    $server->sendDatagram($capturedToken, $chunk);
+                }
+                $client->sendFrame(new Frame(['op' => 'ping_after_burst']))->then(
+                    static function (Frame $reply) use (&$rpcAfterBurstOk, $loop): void {
+                        $rpcAfterBurstOk = (($reply->header['ok'] ?? false) === true);
+                        $loop->addTimer(0.15, static fn () => $loop->stop());
+                    },
+                );
+            },
+        );
+
+        $loop->run();
+
+        self::assertIsString($capturedToken);
+        self::assertSame(16, strlen($capturedToken));
+        self::assertSame($total, $received, "Expected all {$total} direct-send burst datagrams (~234 KB) to arrive.");
+        self::assertTrue($rpcAfterBurstOk, 'Expected RPC sent immediately after video burst to succeed without head-of-line stall.');
+        self::assertContains($capturedToken, $server->activeSessionTokens());
+
+        $prunedZero = $server->pruneStaleSessions(maxIdleSeconds: 10, nowUnix: time());
+        self::assertSame(0, $prunedZero);
+        self::assertContains($capturedToken, $server->activeSessionTokens());
+
+        $prunedIdle = $server->pruneStaleSessions(maxIdleSeconds: 10, nowUnix: time() + 100);
+        self::assertSame(1, $prunedIdle);
+        self::assertSame([], $server->activeSessionTokens());
+
+        // Re-handshake and verify explicit removeSession()
+        $loop2 = new StreamSelectLoop();
+        $server2 = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static fn (Frame $f): Frame => new Frame(['ok' => true]),
+            $loop2,
+        );
+        $addr2 = $server2->listen('127.0.0.1:0');
+        $client2 = new UdpTransportClient($addr2, $clientId, $clientTrust, 2.0, $loop2);
+        $loop2->addTimer(1.5, static fn () => $loop2->stop());
+        $client2->sendFrame(new Frame(['op' => 'ping']))->then(static fn () => $loop2->stop());
+        $loop2->run();
+
+        $tokens2 = $server2->activeSessionTokens();
+        self::assertCount(1, $tokens2);
+        $server2->removeSession($tokens2[0]);
+        self::assertSame([], $server2->activeSessionTokens());
+
+        $client->close();
+        $server->close();
+        $client2->close();
+        $server2->close();
+    }
 }
