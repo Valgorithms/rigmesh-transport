@@ -588,4 +588,71 @@ final class WanTransportTest extends TestCase
         self::assertIsInt($pushIdx);
         self::assertGreaterThan(1, $pushIdx);
     }
+
+    public function testSendDatagramsBurstAndRevocationStop(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::Observe, CapabilityScope::StreamView]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::Observe]);
+
+        $capturedToken = null;
+        $server = null;
+        $burstSent = 0;
+        $received = 0;
+        $burstSize = 12;
+
+        $server = new UdpTransportServer(
+            $serverId,
+            $serverTrust,
+            static function (Frame $frame) use (&$server, &$capturedToken, &$burstSent, $burstSize): Frame {
+                $op = (string) ($frame->header['op'] ?? '');
+                if ($op === 'send_burst' && $server !== null) {
+                    $tok = $server->currentRequestSessionToken();
+                    $capturedToken = $tok;
+                    if ($tok !== null) {
+                        $payloads = [];
+                        for ($i = 0; $i < $burstSize; $i++) {
+                            $payloads[] = pack('N', $i) . str_repeat('B', 64);
+                        }
+                        $burstSent = $server->sendDatagrams($tok, $payloads);
+                    }
+                }
+
+                return new Frame(['ok' => true]);
+            },
+            loop: $loop,
+        );
+
+        $addr = $server->listen('127.0.0.1:0');
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+        $client->onDatagram(static function (string $payload) use (&$received, $burstSize, $loop): void {
+            if (strlen($payload) === 68) {
+                $received++;
+                if ($received >= $burstSize) {
+                    $loop->addTimer(0.05, static fn () => $loop->stop());
+                }
+            }
+        });
+
+        $loop->addTimer(2.0, static fn () => $loop->stop());
+        $client->sendFrame(new Frame(['op' => 'send_burst']));
+        $loop->run();
+
+        self::assertSame($burstSize, $burstSent);
+        self::assertSame($burstSize, $received);
+        self::assertIsString($capturedToken);
+        self::assertSame([$capturedToken], $server->activeSessionTokens());
+
+        $serverTrust->revoke($clientId->peerId);
+        self::assertSame(0, $server->sendDatagrams($capturedToken, ['should_not_send']));
+        self::assertSame([], $server->activeSessionTokens());
+
+        $client->close();
+        $server->close();
+    }
 }

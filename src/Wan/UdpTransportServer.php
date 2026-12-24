@@ -60,7 +60,7 @@ final class UdpTransportServer
     /** @var (callable(list<array{payload: string, peer_id: string}>): void)|null */
     private $datagramBatchHandler;
 
-    /** @var array<string, array{session: SecureSession, peer_address: string, last_activity_unix: int}> tokenHex => state */
+    /** @var array<string, array{session: SecureSession, peer_address: string, last_activity_unix: int}> raw 16-byte token => state */
     private array $sessions = [];
 
     /**
@@ -167,13 +167,12 @@ final class UdpTransportServer
         if (!is_resource($this->rawResource)) {
             return false;
         }
-        $tokenKey = bin2hex($sessionToken);
-        $entry = $this->sessions[$tokenKey] ?? null;
+        $entry = $this->sessions[$sessionToken] ?? null;
         if ($entry === null) {
             return false;
         }
         if (!$this->trustStore->isTrusted($entry['session']->remotePeerId)) {
-            unset($this->sessions[$tokenKey]);
+            unset($this->sessions[$sessionToken]);
 
             return false;
         }
@@ -181,6 +180,42 @@ final class UdpTransportServer
         $packet = chr(self::PKT_DATAGRAM) . $sessionToken . $entry['session']->encrypt($payload);
 
         return $this->sendRaw($packet, $entry['peer_address']);
+    }
+
+    /**
+     * Push a burst of fire-and-forget encrypted datagrams (e.g., all fragments of one video frame),
+     * verifying peer trust and precomputing the packet prefix once per frame.
+     *
+     * @param list<string> $payloads
+     */
+    public function sendDatagrams(string $sessionToken, array $payloads): int
+    {
+        $resource = $this->rawResource;
+        if (!is_resource($resource) || $payloads === []) {
+            return 0;
+        }
+        $entry = $this->sessions[$sessionToken] ?? null;
+        if ($entry === null) {
+            return 0;
+        }
+        $session = $entry['session'];
+        if (!$this->trustStore->isTrusted($session->remotePeerId)) {
+            unset($this->sessions[$sessionToken]);
+
+            return 0;
+        }
+
+        $prefix = chr(self::PKT_DATAGRAM) . $sessionToken;
+        $peerAddress = $entry['peer_address'];
+        $sent = 0;
+        foreach ($payloads as $payload) {
+            $written = @stream_socket_sendto($resource, $prefix . $session->encrypt($payload), 0, $peerAddress);
+            if (is_int($written) && $written > 0) {
+                $sent++;
+            }
+        }
+
+        return $sent;
     }
 
     /**
@@ -193,7 +228,7 @@ final class UdpTransportServer
 
     public function removeSession(string $sessionToken): void
     {
-        unset($this->sessions[bin2hex($sessionToken)]);
+        unset($this->sessions[$sessionToken]);
     }
 
     public function pruneStaleSessions(
@@ -202,12 +237,12 @@ final class UdpTransportServer
     ): int {
         $now = $nowUnix ?? time();
         $removed = 0;
-        foreach ($this->sessions as $tokenHex => $entry) {
+        foreach ($this->sessions as $token => $entry) {
             if (
                 !$this->trustStore->isTrusted($entry['session']->remotePeerId)
                 || ($now - $entry['last_activity_unix']) > $maxIdleSeconds
             ) {
-                unset($this->sessions[$tokenHex]);
+                unset($this->sessions[$token]);
                 $removed++;
             }
         }
@@ -221,12 +256,9 @@ final class UdpTransportServer
     public function activeSessionTokens(): array
     {
         $out = [];
-        foreach ($this->sessions as $tokenHex => $entry) {
+        foreach ($this->sessions as $token => $entry) {
             if ($this->trustStore->isTrusted($entry['session']->remotePeerId)) {
-                $raw = hex2bin($tokenHex);
-                if (is_string($raw)) {
-                    $out[] = $raw;
-                }
+                $out[] = (string) $token;
             }
         }
 
@@ -329,17 +361,16 @@ final class UdpTransportServer
         }
 
         $type = ord($data[0]);
-        $body = substr($data, 1);
 
         if ($type === self::PKT_PROBE) {
-            $this->sendRaw(chr(self::PKT_PROBE_ACK) . $body, $peerAddress);
+            $this->sendRaw(chr(self::PKT_PROBE_ACK) . substr($data, 1), $peerAddress);
 
             return;
         }
 
         if ($type === self::PKT_HANDSHAKE) {
             $this->flushDatagramBatch($datagramBatch);
-            $this->handleHandshake($body, $peerAddress);
+            $this->handleHandshake(substr($data, 1), $peerAddress);
 
             return;
         }
@@ -347,34 +378,32 @@ final class UdpTransportServer
         if ($type !== self::PKT_RPC && $type !== self::PKT_DATAGRAM) {
             return;
         }
-        if (strlen($body) <= 16) {
+        if (strlen($data) <= 17) {
             return;
         }
 
-        $token = substr($body, 0, 16);
-        $tokenKey = bin2hex($token);
-        $entry = $this->sessions[$tokenKey] ?? null;
+        $token = substr($data, 1, 16);
+        $entry = $this->sessions[$token] ?? null;
         if ($entry === null) {
             return;
         }
 
         $session = $entry['session'];
         if (!$this->trustStore->isTrusted($session->remotePeerId)) {
-            unset($this->sessions[$tokenKey]);
+            unset($this->sessions[$token]);
 
             return;
         }
 
-        $ciphertext = substr($body, 16);
         try {
-            $plaintext = $session->decrypt($ciphertext);
+            $plaintext = $session->decrypt(substr($data, 17));
         } catch (Throwable) {
             return;
         }
 
         // Update observed peer address only after AEAD authentication succeeds (NAT rebinding safe).
-        $this->sessions[$tokenKey]['peer_address'] = $peerAddress;
-        $this->sessions[$tokenKey]['last_activity_unix'] = time();
+        $this->sessions[$token]['peer_address'] = $peerAddress;
+        $this->sessions[$token]['last_activity_unix'] = time();
 
         if ($type === self::PKT_DATAGRAM) {
             if ($this->datagramBatchHandler !== null || $this->datagramHandler !== null) {
@@ -409,12 +438,12 @@ final class UdpTransportServer
         }
 
         $promise->then(
-            function (Frame $reply) use ($token, $tokenKey, $session, $reqId): void {
-                if (!is_resource($this->rawResource) || !isset($this->sessions[$tokenKey])) {
+            function (Frame $reply) use ($token, $session, $reqId): void {
+                if (!is_resource($this->rawResource) || !isset($this->sessions[$token])) {
                     return;
                 }
                 if (!$this->trustStore->isTrusted($session->remotePeerId)) {
-                    unset($this->sessions[$tokenKey]);
+                    unset($this->sessions[$token]);
 
                     return;
                 }
@@ -423,14 +452,14 @@ final class UdpTransportServer
                     $header['req_id'] = $reqId;
                 }
                 $wire = $this->codec->encode(new Frame($header, $reply->payload));
-                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
+                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$token]['peer_address']);
             },
-            function (Throwable $e) use ($token, $tokenKey, $session, $reqId): void {
-                if (!is_resource($this->rawResource) || !isset($this->sessions[$tokenKey])) {
+            function (Throwable $e) use ($token, $session, $reqId): void {
+                if (!is_resource($this->rawResource) || !isset($this->sessions[$token])) {
                     return;
                 }
                 if (!$this->trustStore->isTrusted($session->remotePeerId)) {
-                    unset($this->sessions[$tokenKey]);
+                    unset($this->sessions[$token]);
 
                     return;
                 }
@@ -439,7 +468,7 @@ final class UdpTransportServer
                     $header['req_id'] = $reqId;
                 }
                 $wire = $this->codec->encode(new Frame($header));
-                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
+                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$token]['peer_address']);
             },
         );
     }
@@ -461,7 +490,7 @@ final class UdpTransportServer
             $handshake = new SessionHandshake($this->identity, $this->trustStore, isServer: true);
             $session = $handshake->complete($clientHello, allowOutOfOrderWindow: true);
             $token = random_bytes(16);
-            $this->sessions[bin2hex($token)] = [
+            $this->sessions[$token] = [
                 'session' => $session,
                 'peer_address' => $peerAddress,
                 'last_activity_unix' => time(),
