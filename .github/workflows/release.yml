@@ -82,7 +82,7 @@ jobs:
           bump = "none"
 
           def raise_bump(target: str) -> None:
-              nonlocal bump
+              global bump
               if bump_rank[target] > bump_rank[bump]:
                   bump = target
 
