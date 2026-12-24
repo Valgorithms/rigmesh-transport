@@ -317,10 +317,9 @@ final class UdpTransportClient implements TransportInterface
             return;
         }
         $type = ord($data[0]);
-        $body = substr($data, 1);
 
         if ($type === UdpTransportServer::PKT_PROBE_ACK) {
-            $key = bin2hex($body);
+            $key = bin2hex(substr($data, 1));
             $pending = $this->pendingProbes[$key] ?? null;
             if ($pending !== null) {
                 unset($this->pendingProbes[$key]);
@@ -332,25 +331,24 @@ final class UdpTransportClient implements TransportInterface
         }
 
         if ($type === UdpTransportServer::PKT_HANDSHAKE) {
-            $this->handleHandshakeReply($body);
+            $this->handleHandshakeReply(substr($data, 1));
 
             return;
         }
 
-        if (($type !== UdpTransportServer::PKT_RPC && $type !== UdpTransportServer::PKT_DATAGRAM) || strlen($body) <= 16) {
+        if (($type !== UdpTransportServer::PKT_RPC && $type !== UdpTransportServer::PKT_DATAGRAM) || strlen($data) <= 17) {
             return;
         }
         if ($this->session === null || $this->sessionToken === null) {
             return;
         }
 
-        $token = substr($body, 0, 16);
-        if (!hash_equals($this->sessionToken, $token)) {
+        if (!hash_equals($this->sessionToken, substr($data, 1, 16))) {
             return;
         }
 
         try {
-            $plaintext = $this->session->decrypt(substr($body, 16));
+            $plaintext = $this->session->decrypt(substr($data, 17));
         } catch (Throwable) {
             return;
         }
