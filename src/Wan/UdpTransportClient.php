@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Transport\Wan;
 
-use React\Datagram\Socket;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
@@ -28,7 +27,8 @@ use function React\Promise\reject;
 use function React\Promise\resolve;
 
 /**
- * Encrypted UDP client using an unconnected socket for cross-OS safety (avoids Windows
+ * Encrypted UDP client using an unconnected non-blocking socket with a direct batch-drain
+ * read loop (up to MAX_PACKETS_PER_TICK packets/tick) for cross-OS safety (avoids Windows
  * WSAECONNRESET exceptions on unreachable peers) and a 64-packet anti-replay window.
  */
 final class UdpTransportClient implements TransportInterface
@@ -36,7 +36,6 @@ final class UdpTransportClient implements TransportInterface
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
     private readonly string $targetEndpoint;
-    private ?Socket $socket = null;
 
     /** @var resource|null */
     private $rawResource = null;
@@ -108,7 +107,7 @@ final class UdpTransportClient implements TransportInterface
     public function probeRttMs(float $timeoutSeconds = 1.0): PromiseInterface
     {
         try {
-            $socket = $this->ensureSocket();
+            $resource = $this->ensureSocket();
         } catch (Throwable $e) {
             return reject($e);
         }
@@ -129,7 +128,7 @@ final class UdpTransportClient implements TransportInterface
             'timer' => $timer,
             'start_ns' => hrtime(true),
         ];
-        $socket->send(chr(UdpTransportServer::PKT_PROBE) . $nonce, $this->targetEndpoint);
+        @stream_socket_sendto($resource, chr(UdpTransportServer::PKT_PROBE) . $nonce, 0, $this->targetEndpoint);
 
         return $deferred->promise();
     }
@@ -140,10 +139,10 @@ final class UdpTransportClient implements TransportInterface
     public function sendFrame(Frame $frame): PromiseInterface
     {
         return $this->ensureSession()->then(function () use ($frame): PromiseInterface {
-            $socket = $this->socket;
+            $resource = $this->rawResource;
             $session = $this->session;
             $token = $this->sessionToken;
-            if ($socket === null || $session === null || $token === null) {
+            if (!is_resource($resource) || $session === null || $token === null) {
                 return reject(new RuntimeException('UDP session closed before sending frame.'));
             }
 
@@ -159,7 +158,12 @@ final class UdpTransportClient implements TransportInterface
 
             $this->pendingRpcs[$reqId] = ['deferred' => $deferred, 'timer' => $timer];
             $innerWire = $this->codec->encode(new Frame([...$frame->header, 'req_id' => $reqId], $frame->payload));
-            $socket->send(chr(UdpTransportServer::PKT_RPC) . $token . $session->encrypt($innerWire), $this->targetEndpoint);
+            @stream_socket_sendto(
+                $resource,
+                chr(UdpTransportServer::PKT_RPC) . $token . $session->encrypt($innerWire),
+                0,
+                $this->targetEndpoint,
+            );
 
             return $deferred->promise();
         });
@@ -167,22 +171,29 @@ final class UdpTransportClient implements TransportInterface
 
     /**
      * Send a fire-and-forget encrypted datagram (no RPC reply wait).
+     * Synchronous fast-path when the encrypted session is already established.
      *
      * @return PromiseInterface<void>
      */
     public function sendDatagram(string $payload): PromiseInterface
     {
+        if (
+            $this->session !== null
+            && $this->sessionToken !== null
+            && is_resource($this->rawResource)
+        ) {
+            $packet = chr(UdpTransportServer::PKT_DATAGRAM) . $this->sessionToken . $this->session->encrypt($payload);
+            @stream_socket_sendto($this->rawResource, $packet, 0, $this->targetEndpoint);
+
+            return resolve(null);
+        }
+
         return $this->ensureSession()->then(function () use ($payload): void {
-            if ($this->socket === null || $this->session === null || $this->sessionToken === null) {
+            if (!is_resource($this->rawResource) || $this->session === null || $this->sessionToken === null) {
                 throw new RuntimeException('UDP session closed before sending datagram.');
             }
             $packet = chr(UdpTransportServer::PKT_DATAGRAM) . $this->sessionToken . $this->session->encrypt($payload);
-            if (is_resource($this->rawResource)) {
-                @stream_socket_sendto($this->rawResource, $packet, 0, $this->targetEndpoint);
-
-                return;
-            }
-            $this->socket->send($packet, $this->targetEndpoint);
+            @stream_socket_sendto($this->rawResource, $packet, 0, $this->targetEndpoint);
         });
     }
 
@@ -210,10 +221,13 @@ final class UdpTransportClient implements TransportInterface
         $this->session = null;
         $this->sessionToken = null;
         $this->pendingHandshake = null;
-        $this->rawResource = null;
-        if ($this->socket !== null) {
-            $this->socket->close();
-            $this->socket = null;
+        if (is_resource($this->rawResource)) {
+            $resource = $this->rawResource;
+            $this->rawResource = null;
+            $this->loop->removeReadStream($resource);
+            @fclose($resource);
+        } else {
+            $this->rawResource = null;
         }
     }
 
@@ -230,7 +244,7 @@ final class UdpTransportClient implements TransportInterface
         }
 
         try {
-            $socket = $this->ensureSocket();
+            $resource = $this->ensureSocket();
         } catch (Throwable $e) {
             return reject($e);
         }
@@ -249,15 +263,18 @@ final class UdpTransportClient implements TransportInterface
         });
 
         $payload = json_encode(['client_hello' => $handshake->createHello()], JSON_THROW_ON_ERROR);
-        $socket->send(chr(UdpTransportServer::PKT_HANDSHAKE) . $payload, $this->targetEndpoint);
+        @stream_socket_sendto($resource, chr(UdpTransportServer::PKT_HANDSHAKE) . $payload, 0, $this->targetEndpoint);
 
         return $deferred->promise();
     }
 
-    private function ensureSocket(): Socket
+    /**
+     * @return resource
+     */
+    private function ensureSocket()
     {
-        if ($this->socket !== null) {
-            return $this->socket;
+        if (is_resource($this->rawResource)) {
+            return $this->rawResource;
         }
 
         $bind = 'udp://' . preg_replace('#^udp://#i', '', $this->bindUri);
@@ -271,15 +288,27 @@ final class UdpTransportClient implements TransportInterface
         @stream_set_blocking($resource, false);
         $this->rawResource = $resource;
 
-        $socket = new Socket($this->loop, $resource);
-        $socket->on('message', function (string $data): void {
-            $this->handlePacket($data);
+        $this->loop->addReadStream($resource, function (): void {
+            $this->drainIncomingPackets();
         });
-        $socket->on('error', static function (Throwable $_): void {
-        });
-        $this->socket = $socket;
 
-        return $socket;
+        return $resource;
+    }
+
+    private function drainIncomingPackets(): void
+    {
+        for ($i = 0; $i < UdpTransportServer::MAX_PACKETS_PER_TICK; $i++) {
+            $resource = $this->rawResource;
+            if (!is_resource($resource)) {
+                return;
+            }
+            $peerAddress = '';
+            $data = @stream_socket_recvfrom($resource, 65536, 0, $peerAddress);
+            if (!is_string($data) || $data === '') {
+                return;
+            }
+            $this->handlePacket($data);
+        }
     }
 
     private function handlePacket(string $data): void

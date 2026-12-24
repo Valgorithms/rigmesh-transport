@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Transport\Wan;
 
-use React\Datagram\Socket;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\Promise\PromiseInterface;
@@ -26,6 +25,10 @@ use Valgorithms\Rigmesh\Transport\FrameExchange;
  * - 0x05: Fire-and-forget encrypted datagrams (for media/input streams)
  * - Optional RFC 5389 STUN Binding responder on the same socket
  *
+ * Uses a direct non-blocking stream_socket_recvfrom/sendto batch-drain loop (up to
+ * MAX_PACKETS_PER_TICK packets per event-loop tick) instead of React\Datagram\Socket
+ * so high-rate video/input bursts never build unbounded receive queue lag.
+ *
  * Does NOT bind a socket until listen() is explicitly called.
  */
 final class UdpTransportServer
@@ -37,14 +40,15 @@ final class UdpTransportServer
     public const int PKT_DATAGRAM = 0x05;
     public const int DEFAULT_SOCKET_BUFFER_BYTES = 4_194_304;
     public const int DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 90;
+    public const int MAX_PACKETS_PER_TICK = 256;
 
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
-    private ?Socket $socket = null;
 
     /** @var resource|null */
     private $rawResource = null;
 
+    private ?string $localAddress = null;
     private ?string $currentRequestSessionToken = null;
 
     /** @var callable(Frame, string): (Frame|PromiseInterface<Frame>) */
@@ -53,12 +57,16 @@ final class UdpTransportServer
     /** @var (callable(string, string): void)|null */
     private $datagramHandler;
 
+    /** @var (callable(list<array{payload: string, peer_id: string}>): void)|null */
+    private $datagramBatchHandler;
+
     /** @var array<string, array{session: SecureSession, peer_address: string, last_activity_unix: int}> tokenHex => state */
     private array $sessions = [];
 
     /**
      * @param callable(Frame, string): (Frame|PromiseInterface<Frame>) $handler receives ($frame, $remotePeerId)
      * @param (callable(string, string): void)|null $datagramHandler receives ($payload, $remotePeerId)
+     * @param (callable(list<array{payload: string, peer_id: string}>): void)|null $datagramBatchHandler receives consecutive datagram batch
      */
     public function __construct(
         private readonly DeviceIdentity $identity,
@@ -68,9 +76,11 @@ final class UdpTransportServer
         ?FrameCodec $codec = null,
         ?callable $datagramHandler = null,
         private readonly bool $enableStunResponder = false,
+        ?callable $datagramBatchHandler = null,
     ) {
         $this->handler = $handler;
         $this->datagramHandler = $datagramHandler;
+        $this->datagramBatchHandler = $datagramBatchHandler;
         $this->loop = $loop ?? Loop::get();
         $this->codec = $codec ?? new FrameCodec();
     }
@@ -107,6 +117,22 @@ final class UdpTransportServer
         ];
     }
 
+    public static function sanitizeAddress(string|false $address): ?string
+    {
+        if ($address === false || $address === '') {
+            return null;
+        }
+        $pos = strrpos($address, ':');
+        if ($pos !== false && strpos($address, ':') < $pos && $address[0] !== '[') {
+            $host = substr($address, 0, $pos);
+            $port = substr($address, $pos + 1);
+
+            return "[{$host}]:{$port}";
+        }
+
+        return $address;
+    }
+
     public function listen(string $uri = '127.0.0.1:0'): string
     {
         $bind = 'udp://' . preg_replace('#^udp://#i', '', $uri);
@@ -119,21 +145,18 @@ final class UdpTransportServer
         self::configureSocketBuffers($resource);
         @stream_set_blocking($resource, false);
         $this->rawResource = $resource;
+        $this->localAddress = self::sanitizeAddress(@stream_socket_get_name($resource, false));
 
-        $socket = new Socket($this->loop, $resource);
-        $socket->on('message', function (string $data, string $peerAddress): void {
-            $this->handlePacket($data, $peerAddress);
+        $this->loop->addReadStream($resource, function (): void {
+            $this->drainIncomingPackets();
         });
-        $socket->on('error', static function (Throwable $_): void {
-        });
-        $this->socket = $socket;
 
-        return (string) $socket->getLocalAddress();
+        return (string) ($this->localAddress ?? '');
     }
 
     public function address(): ?string
     {
-        return $this->socket?->getLocalAddress();
+        return $this->localAddress;
     }
 
     /**
@@ -141,7 +164,7 @@ final class UdpTransportServer
      */
     public function sendDatagram(string $sessionToken, string $payload): bool
     {
-        if ($this->socket === null) {
+        if (!is_resource($this->rawResource)) {
             return false;
         }
         $tokenKey = bin2hex($sessionToken);
@@ -156,14 +179,8 @@ final class UdpTransportServer
         }
 
         $packet = chr(self::PKT_DATAGRAM) . $sessionToken . $entry['session']->encrypt($payload);
-        if (is_resource($this->rawResource)) {
-            $written = @stream_socket_sendto($this->rawResource, $packet, 0, $entry['peer_address']);
 
-            return is_int($written) && $written > 0;
-        }
-        $this->socket->send($packet, $entry['peer_address']);
-
-        return true;
+        return $this->sendRaw($packet, $entry['peer_address']);
     }
 
     /**
@@ -219,26 +236,92 @@ final class UdpTransportServer
     public function close(): void
     {
         $this->sessions = [];
-        $this->rawResource = null;
         $this->currentRequestSessionToken = null;
-        if ($this->socket !== null) {
-            $this->socket->close();
-            $this->socket = null;
+        $this->localAddress = null;
+        if (is_resource($this->rawResource)) {
+            $resource = $this->rawResource;
+            $this->rawResource = null;
+            $this->loop->removeReadStream($resource);
+            @fclose($resource);
+        } else {
+            $this->rawResource = null;
         }
     }
 
-    private function handlePacket(string $data, string $peerAddress): void
+    private function sendRaw(string $packet, string $peerAddress): bool
     {
-        if ($data === '' || $this->socket === null) {
+        if (!is_resource($this->rawResource)) {
+            return false;
+        }
+        $written = @stream_socket_sendto($this->rawResource, $packet, 0, $peerAddress);
+
+        return is_int($written) && $written > 0;
+    }
+
+    private function drainIncomingPackets(): void
+    {
+        /** @var list<array{payload: string, peer_id: string}> $datagramBatch */
+        $datagramBatch = [];
+
+        for ($i = 0; $i < self::MAX_PACKETS_PER_TICK; $i++) {
+            $resource = $this->rawResource;
+            if (!is_resource($resource)) {
+                break;
+            }
+            $peerAddress = '';
+            $data = @stream_socket_recvfrom($resource, 65536, 0, $peerAddress);
+            if (!is_string($data) || $data === '') {
+                break;
+            }
+            $sanitized = self::sanitizeAddress($peerAddress);
+            if ($sanitized === null) {
+                continue;
+            }
+            $this->handlePacket($data, $sanitized, $datagramBatch);
+        }
+
+        $this->flushDatagramBatch($datagramBatch);
+    }
+
+    /**
+     * @param list<array{payload: string, peer_id: string}> $datagramBatch
+     */
+    private function flushDatagramBatch(array &$datagramBatch): void
+    {
+        if ($datagramBatch === []) {
+            return;
+        }
+        $batch = $datagramBatch;
+        $datagramBatch = [];
+
+        if ($this->datagramBatchHandler !== null) {
+            ($this->datagramBatchHandler)($batch);
+
+            return;
+        }
+        if ($this->datagramHandler !== null) {
+            foreach ($batch as $item) {
+                ($this->datagramHandler)($item['payload'], $item['peer_id']);
+            }
+        }
+    }
+
+    /**
+     * @param list<array{payload: string, peer_id: string}> $datagramBatch
+     */
+    private function handlePacket(string $data, string $peerAddress, array &$datagramBatch): void
+    {
+        if ($data === '' || !is_resource($this->rawResource)) {
             return;
         }
 
         if ($this->enableStunResponder && StunCodec::isBindingRequest($data)) {
+            $this->flushDatagramBatch($datagramBatch);
             try {
                 $decoded = StunCodec::decode($data);
                 [$host, $port] = StunCodec::splitHostPort($peerAddress);
                 $response = StunCodec::encodeBindingResponse($decoded['transaction_id'], $host, $port, useXor: true);
-                $this->socket->send($response, $peerAddress);
+                $this->sendRaw($response, $peerAddress);
             } catch (Throwable) {
             }
 
@@ -249,12 +332,13 @@ final class UdpTransportServer
         $body = substr($data, 1);
 
         if ($type === self::PKT_PROBE) {
-            $this->socket->send(chr(self::PKT_PROBE_ACK) . $body, $peerAddress);
+            $this->sendRaw(chr(self::PKT_PROBE_ACK) . $body, $peerAddress);
 
             return;
         }
 
         if ($type === self::PKT_HANDSHAKE) {
+            $this->flushDatagramBatch($datagramBatch);
             $this->handleHandshake($body, $peerAddress);
 
             return;
@@ -293,12 +377,17 @@ final class UdpTransportServer
         $this->sessions[$tokenKey]['last_activity_unix'] = time();
 
         if ($type === self::PKT_DATAGRAM) {
-            if ($this->datagramHandler !== null) {
-                ($this->datagramHandler)($plaintext, $session->remotePeerId);
+            if ($this->datagramBatchHandler !== null || $this->datagramHandler !== null) {
+                $datagramBatch[] = [
+                    'payload' => $plaintext,
+                    'peer_id' => $session->remotePeerId,
+                ];
             }
 
             return;
         }
+
+        $this->flushDatagramBatch($datagramBatch);
 
         try {
             $innerFrame = $this->codec->decodeSingle($plaintext);
@@ -321,7 +410,7 @@ final class UdpTransportServer
 
         $promise->then(
             function (Frame $reply) use ($token, $tokenKey, $session, $reqId): void {
-                if ($this->socket === null || !isset($this->sessions[$tokenKey])) {
+                if (!is_resource($this->rawResource) || !isset($this->sessions[$tokenKey])) {
                     return;
                 }
                 if (!$this->trustStore->isTrusted($session->remotePeerId)) {
@@ -334,10 +423,10 @@ final class UdpTransportServer
                     $header['req_id'] = $reqId;
                 }
                 $wire = $this->codec->encode(new Frame($header, $reply->payload));
-                $this->socket->send(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
+                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
             },
             function (Throwable $e) use ($token, $tokenKey, $session, $reqId): void {
-                if ($this->socket === null || !isset($this->sessions[$tokenKey])) {
+                if (!is_resource($this->rawResource) || !isset($this->sessions[$tokenKey])) {
                     return;
                 }
                 if (!$this->trustStore->isTrusted($session->remotePeerId)) {
@@ -350,14 +439,14 @@ final class UdpTransportServer
                     $header['req_id'] = $reqId;
                 }
                 $wire = $this->codec->encode(new Frame($header));
-                $this->socket->send(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
+                $this->sendRaw(chr(self::PKT_RPC) . $token . $session->encrypt($wire), $this->sessions[$tokenKey]['peer_address']);
             },
         );
     }
 
     private function handleHandshake(string $body, string $peerAddress): void
     {
-        if ($this->socket === null) {
+        if (!is_resource($this->rawResource)) {
             return;
         }
 
@@ -381,10 +470,10 @@ final class UdpTransportServer
                 'server_hello' => $handshake->createHello(),
                 'session_token' => base64_encode($token),
             ], JSON_THROW_ON_ERROR);
-            $this->socket->send(chr(self::PKT_HANDSHAKE) . $reply, $peerAddress);
+            $this->sendRaw(chr(self::PKT_HANDSHAKE) . $reply, $peerAddress);
         } catch (Throwable $e) {
             $err = json_encode(['error' => $e->getMessage()], JSON_THROW_ON_ERROR);
-            $this->socket->send(chr(self::PKT_HANDSHAKE) . $err, $peerAddress);
+            $this->sendRaw(chr(self::PKT_HANDSHAKE) . $err, $peerAddress);
         }
     }
 }

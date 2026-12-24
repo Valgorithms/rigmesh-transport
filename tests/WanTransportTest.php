@@ -510,4 +510,82 @@ final class WanTransportTest extends TestCase
         self::assertSame($total, $received);
         self::assertTrue($rpcOk);
     }
+
+    public function testBidirectionalUdpBatchDrainDeliversAllDatagrams(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::Observe]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::Observe]);
+
+        $serverReceived = 0;
+        $batchCalls = 0;
+        $clientReceived = 0;
+        $burst = 40;
+        $orderEvents = [];
+
+        /** @var UdpTransportServer|null $server */
+        $server = null;
+        $server = new UdpTransportServer(
+            identity: $serverId,
+            trustStore: $serverTrust,
+            handler: static function (Frame $f) use (&$server, &$orderEvents, $burst): Frame {
+                $op = (string) ($f->header['op'] ?? '');
+                $orderEvents[] = 'rpc:' . $op;
+                if ($op === 'push_burst' && $server !== null) {
+                    $tok = $server->currentRequestSessionToken();
+                    if ($tok !== null) {
+                        for ($i = 0; $i < $burst; $i++) {
+                            $server->sendDatagram($tok, pack('N', $i) . str_repeat('V', 28));
+                        }
+                    }
+                }
+
+                return new Frame(['ok' => true]);
+            },
+            loop: $loop,
+            datagramBatchHandler: static function (array $batch) use (&$serverReceived, &$batchCalls, &$orderEvents): void {
+                $batchCalls++;
+                $serverReceived += count($batch);
+                $orderEvents[] = 'batch:' . count($batch);
+            },
+        );
+
+        $addr = $server->listen('127.0.0.1:0');
+        $client = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+        $client->onDatagram(static function (string $payload) use (&$clientReceived, $burst, $loop): void {
+            if (strlen($payload) === 32) {
+                $clientReceived++;
+                if ($clientReceived >= $burst) {
+                    $loop->addTimer(0.05, static fn () => $loop->stop());
+                }
+            }
+        });
+
+        $loop->addTimer(2.0, static fn () => $loop->stop());
+        $client->sendFrame(new Frame(['op' => 'handshake']))->then(
+            static function () use ($client, $burst): void {
+                for ($i = 0; $i < $burst; $i++) {
+                    $client->sendDatagram(str_repeat('M', 24));
+                }
+                $client->sendFrame(new Frame(['op' => 'push_burst']));
+            },
+        );
+
+        $loop->run();
+        $client->close();
+        $server->close();
+
+        self::assertSame($burst, $serverReceived);
+        self::assertGreaterThanOrEqual(1, $batchCalls);
+        self::assertSame($burst, $clientReceived);
+        self::assertSame('rpc:handshake', $orderEvents[0] ?? null);
+        // Causal order: datagrams sent before push_burst are flushed before rpc:push_burst
+        $pushIdx = array_search('rpc:push_burst', $orderEvents, true);
+        self::assertIsInt($pushIdx);
+        self::assertGreaterThan(1, $pushIdx);
+    }
 }
