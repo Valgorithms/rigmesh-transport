@@ -35,6 +35,7 @@ final class UdpTransportServer
     public const int PKT_PROBE = 0x03;
     public const int PKT_PROBE_ACK = 0x04;
     public const int PKT_DATAGRAM = 0x05;
+    public const int DEFAULT_SOCKET_BUFFER_BYTES = 4_194_304;
 
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
@@ -68,6 +69,38 @@ final class UdpTransportServer
         $this->codec = $codec ?? new FrameCodec();
     }
 
+    /**
+     * Raise UDP socket receive/send buffer sizes (Windows defaults to ~64 KB, which drops
+     * multi-fragment video keyframes). Leaves the underlying stream open.
+     *
+     * @return array{rcvbuf: ?int, sndbuf: ?int}
+     */
+    public static function configureSocketBuffers(mixed $resource, int $bufferBytes = self::DEFAULT_SOCKET_BUFFER_BYTES): array
+    {
+        if (
+            !is_resource($resource)
+            || !function_exists('socket_import_stream')
+            || !function_exists('socket_set_option')
+        ) {
+            return ['rcvbuf' => null, 'sndbuf' => null];
+        }
+        $target = max(65_536, $bufferBytes);
+        $sock = @socket_import_stream($resource);
+        if ($sock === false) {
+            return ['rcvbuf' => null, 'sndbuf' => null];
+        }
+        @socket_set_option($sock, SOL_SOCKET, SO_RCVBUF, $target);
+        @socket_set_option($sock, SOL_SOCKET, SO_SNDBUF, $target);
+        $rcv = function_exists('socket_get_option') ? @socket_get_option($sock, SOL_SOCKET, SO_RCVBUF) : false;
+        $snd = function_exists('socket_get_option') ? @socket_get_option($sock, SOL_SOCKET, SO_SNDBUF) : false;
+        unset($sock);
+
+        return [
+            'rcvbuf' => is_int($rcv) ? $rcv : null,
+            'sndbuf' => is_int($snd) ? $snd : null,
+        ];
+    }
+
     public function listen(string $uri = '127.0.0.1:0'): string
     {
         $bind = 'udp://' . preg_replace('#^udp://#i', '', $uri);
@@ -77,6 +110,7 @@ final class UdpTransportServer
         if (!is_resource($resource)) {
             throw new RuntimeException("Unable to bind UDP server socket: {$errstr} ({$errno})");
         }
+        self::configureSocketBuffers($resource);
 
         $socket = new Socket($this->loop, $resource);
         $socket->on('message', function (string $data, string $peerAddress): void {

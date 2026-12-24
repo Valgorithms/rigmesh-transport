@@ -257,6 +257,7 @@ final class UdpTransportClient implements TransportInterface
         if (!is_resource($resource)) {
             throw new RuntimeException("Unable to bind UDP client socket: {$errstr} ({$errno})");
         }
+        UdpTransportServer::configureSocketBuffers($resource);
 
         $socket = new Socket($this->loop, $resource);
         $socket->on('message', function (string $data): void {
