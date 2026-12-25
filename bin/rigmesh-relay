@@ -1,0 +1,165 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use React\EventLoop\StreamSelectLoop;
+use Valgorithms\Rigmesh\Transport\Runtime\SignalController;
+use Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer;
+use Valgorithms\Rigmesh\Transport\Wan\EndpointAddress;
+
+$autoloadPaths = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../../../autoload.php',
+];
+$autoloaded = false;
+foreach ($autoloadPaths as $path) {
+    if (is_file($path)) {
+        require $path;
+        $autoloaded = true;
+        break;
+    }
+}
+if (!$autoloaded) {
+    fwrite(STDERR, "Autoload file not found. Run composer install first.\n");
+    exit(1);
+}
+
+$usage = <<<'TEXT'
+Usage: rigmesh-relay [options]
+
+Standalone blind encrypted RM01 relay server (forwards opaque ciphertexts only).
+
+Options:
+  --listen <addr:port>   IPv4 or [IPv6]:port to bind (default: 127.0.0.1:0)
+  --max-sessions <N>     Maximum concurrent peer sessions (default: 256)
+  --idle-ttl <sec>       Idle session expiration in seconds (default: 300)
+  --json-ready           Emit a single rigmesh.relay.ready.v1 JSON line on stdout
+  --help, -h             Show this help message and exit
+
+TEXT;
+
+$listen = '127.0.0.1:0';
+$maxSessions = BlindRelayServer::DEFAULT_MAX_SESSIONS;
+$idleTtl = BlindRelayServer::DEFAULT_IDLE_TTL_SECONDS;
+$jsonReady = false;
+
+$args = array_slice($argv, 1);
+$count = count($args);
+
+$parsePositiveInt = static function (string $value, string $flag): int {
+    if ($value === '' || !ctype_digit($value)) {
+        fwrite(STDERR, "Invalid integer for {$flag}.\n");
+        exit(2);
+    }
+    $parsed = (int) $value;
+    if ($parsed <= 0) {
+        fwrite(STDERR, "{$flag} must be positive.\n");
+        exit(2);
+    }
+
+    return $parsed;
+};
+
+for ($i = 0; $i < $count; $i++) {
+    $arg = $args[$i];
+
+    if ($arg === '--help' || $arg === '-h') {
+        fwrite(STDOUT, $usage);
+        exit(0);
+    }
+    if ($arg === '--json-ready') {
+        $jsonReady = true;
+        continue;
+    }
+
+    if ($arg === '--listen' || str_starts_with($arg, '--listen=')) {
+        if ($arg === '--listen') {
+            if (!isset($args[$i + 1])) {
+                fwrite(STDERR, "Missing value for --listen.\n");
+                exit(2);
+            }
+            $listen = $args[++$i];
+        } else {
+            $listen = substr($arg, strlen('--listen='));
+        }
+        continue;
+    }
+
+    if ($arg === '--max-sessions' || str_starts_with($arg, '--max-sessions=')) {
+        if ($arg === '--max-sessions') {
+            if (!isset($args[$i + 1])) {
+                fwrite(STDERR, "Missing value for --max-sessions.\n");
+                exit(2);
+            }
+            $val = $args[++$i];
+        } else {
+            $val = substr($arg, strlen('--max-sessions='));
+        }
+        $maxSessions = $parsePositiveInt($val, '--max-sessions');
+        continue;
+    }
+
+    if ($arg === '--idle-ttl' || str_starts_with($arg, '--idle-ttl=')) {
+        if ($arg === '--idle-ttl') {
+            if (!isset($args[$i + 1])) {
+                fwrite(STDERR, "Missing value for --idle-ttl.\n");
+                exit(2);
+            }
+            $val = $args[++$i];
+        } else {
+            $val = substr($arg, strlen('--idle-ttl='));
+        }
+        $idleTtl = $parsePositiveInt($val, '--idle-ttl');
+        continue;
+    }
+
+    fwrite(STDERR, "Unknown option: {$arg}\n");
+    fwrite(STDERR, $usage);
+    exit(2);
+}
+
+try {
+    $canonicalListen = EndpointAddress::parse($listen, allowPortZero: true)->format();
+} catch (Throwable $e) {
+    fwrite(STDERR, 'Invalid --listen address: ' . $e->getMessage() . "\n");
+    exit(2);
+}
+
+try {
+    $loop = new StreamSelectLoop();
+    $relay = new BlindRelayServer(
+        loop: $loop,
+        maxSessions: $maxSessions,
+        idleTtlSeconds: $idleTtl,
+    );
+    $rawBound = $relay->listen($canonicalListen);
+    $boundHostPort = preg_replace('#^tcp://#i', '', $rawBound) ?? $rawBound;
+    $boundAddress = EndpointAddress::parse($boundHostPort, allowPortZero: true)->format();
+
+    $signals = new SignalController();
+    $signals->onShutdown(static function () use ($relay, $loop): void {
+        $relay->close();
+        $loop->stop();
+    });
+    $signals->attach($loop);
+
+    if ($jsonReady) {
+        $readyLine = json_encode([
+            'schema' => 'rigmesh.relay.ready.v1',
+            'address' => $boundAddress,
+            'max_sessions' => $maxSessions,
+            'idle_ttl_seconds' => $idleTtl,
+            'blind' => true,
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        fwrite(STDOUT, $readyLine . "\n");
+        fflush(STDOUT);
+    }
+
+    $loop->run();
+    $relay->close();
+    exit(0);
+} catch (Throwable $e) {
+    fwrite(STDERR, 'Relay server failed: ' . $e->getMessage() . "\n");
+    exit(1);
+}
