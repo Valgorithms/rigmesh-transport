@@ -36,6 +36,9 @@
             "Valgorithms\\Rigmesh\\Transport\\Tests\\": "tests/"
         }
     },
+    "bin": [
+        "bin/rigmesh-relay"
+    ],
     "scripts": {
         "test": "phpunit"
     },

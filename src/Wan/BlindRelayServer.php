@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Transport\Wan;
 
+use InvalidArgumentException;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
 use Throwable;
@@ -27,14 +29,21 @@ use Valgorithms\Rigmesh\Security\DeviceIdentity;
 final class BlindRelayServer
 {
     public const string AUTH_DOMAIN = 'RIGMESH-RELAY-AUTH-V1';
+    public const int DEFAULT_MAX_SESSIONS = 256;
+    public const int DEFAULT_IDLE_TTL_SECONDS = 300;
 
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
     private readonly DeviceIdentity $relayIdentity;
     private ?SocketServer $server = null;
+    private ?TimerInterface $pruneTimer = null;
+    private int $activeSockets = 0;
 
     /** @var array<string, ConnectionInterface> peerId => active connection */
     private array $connections = [];
+
+    /** @var array<string, float> peerId => last monotonic activity timestamp */
+    private array $lastActivity = [];
 
     /** @var array<string, list<array<string, mixed>>> peerId => registered ICE candidates */
     private array $candidates = [];
@@ -50,7 +59,16 @@ final class BlindRelayServer
         ?LoopInterface $loop = null,
         ?FrameCodec $codec = null,
         ?callable $onForwardedOpaque = null,
+        private readonly int $maxSessions = self::DEFAULT_MAX_SESSIONS,
+        private readonly int $idleTtlSeconds = self::DEFAULT_IDLE_TTL_SECONDS,
     ) {
+        if ($maxSessions <= 0) {
+            throw new InvalidArgumentException("maxSessions must be positive: {$maxSessions}.");
+        }
+        if ($idleTtlSeconds <= 0) {
+            throw new InvalidArgumentException("idleTtlSeconds must be positive: {$idleTtlSeconds}.");
+        }
+
         $this->relayIdentity = $relayIdentity ?? DeviceIdentity::generate();
         $this->loop = $loop ?? Loop::get();
         $this->codec = $codec ?? new FrameCodec();
@@ -62,6 +80,16 @@ final class BlindRelayServer
         return $this->relayIdentity->peerId;
     }
 
+    public function maxSessions(): int
+    {
+        return $this->maxSessions;
+    }
+
+    public function idleTtlSeconds(): int
+    {
+        return $this->idleTtlSeconds;
+    }
+
     public function listen(string $uri = '127.0.0.1:0'): string
     {
         $server = new SocketServer($uri, [], $this->loop);
@@ -69,6 +97,14 @@ final class BlindRelayServer
             $this->handleConnection($conn);
         });
         $this->server = $server;
+
+        if ($this->pruneTimer !== null) {
+            $this->loop->cancelTimer($this->pruneTimer);
+        }
+        $interval = min(30.0, max(1.0, $this->idleTtlSeconds / 2.0));
+        $this->pruneTimer = $this->loop->addPeriodicTimer($interval, function (): void {
+            $this->pruneIdleSessions();
+        });
 
         return (string) $server->getAddress();
     }
@@ -83,12 +119,35 @@ final class BlindRelayServer
         return count($this->connections);
     }
 
+    public function pruneIdleSessions(?float $nowMonotonic = null): int
+    {
+        $now = $nowMonotonic ?? (hrtime(true) / 1e9);
+        $pruned = 0;
+
+        foreach ($this->lastActivity as $peerId => $lastSeen) {
+            if (($now - $lastSeen) < $this->idleTtlSeconds) {
+                continue;
+            }
+            $conn = $this->connections[$peerId] ?? null;
+            unset($this->connections[$peerId], $this->candidates[$peerId], $this->lastActivity[$peerId]);
+            $conn?->close();
+            $pruned++;
+        }
+
+        return $pruned;
+    }
+
     public function close(): void
     {
+        if ($this->pruneTimer !== null) {
+            $this->loop->cancelTimer($this->pruneTimer);
+            $this->pruneTimer = null;
+        }
         foreach ($this->connections as $conn) {
             $conn->close();
         }
         $this->connections = [];
+        $this->lastActivity = [];
         $this->candidates = [];
         if ($this->server !== null) {
             $this->server->close();
@@ -98,6 +157,14 @@ final class BlindRelayServer
 
     private function handleConnection(ConnectionInterface $conn): void
     {
+        if ($this->activeSockets >= $this->maxSessions) {
+            $conn->end($this->codec->encode(new Frame(['op' => 'relay_auth_error', 'error' => 'relay max sessions reached'])));
+
+            return;
+        }
+
+        $this->activeSockets++;
+        $socketCounted = true;
         $nonce = random_bytes(32);
         $buffer = '';
         $authedPeerId = null;
@@ -132,8 +199,14 @@ final class BlindRelayServer
 
                         return;
                     }
+                    if (!isset($this->connections[$peerId]) && count($this->connections) >= $this->maxSessions) {
+                        $conn->end($this->codec->encode(new Frame(['op' => 'relay_auth_error', 'error' => 'relay max sessions reached'])));
+
+                        return;
+                    }
                     $authedPeerId = $peerId;
                     $this->connections[$peerId] = $conn;
+                    $this->lastActivity[$peerId] = hrtime(true) / 1e9;
                     $conn->write($this->codec->encode(new Frame([
                         'op' => 'relay_auth_ok',
                         'peer_id' => $peerId,
@@ -142,13 +215,18 @@ final class BlindRelayServer
                     continue;
                 }
 
+                $this->lastActivity[$authedPeerId] = hrtime(true) / 1e9;
                 $this->dispatchAuthenticated($conn, $authedPeerId, $op, $frame);
             }
         });
 
-        $conn->on('close', function () use ($conn, &$authedPeerId): void {
+        $conn->on('close', function () use ($conn, &$authedPeerId, &$socketCounted): void {
+            if ($socketCounted) {
+                $socketCounted = false;
+                $this->activeSockets = max(0, $this->activeSockets - 1);
+            }
             if ($authedPeerId !== null && ($this->connections[$authedPeerId] ?? null) === $conn) {
-                unset($this->connections[$authedPeerId], $this->candidates[$authedPeerId]);
+                unset($this->connections[$authedPeerId], $this->candidates[$authedPeerId], $this->lastActivity[$authedPeerId]);
             }
         });
     }
