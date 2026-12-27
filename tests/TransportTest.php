@@ -7,6 +7,7 @@ namespace Valgorithms\Rigmesh\Transport\Tests;
 use PHPUnit\Framework\TestCase;
 use React\EventLoop\StreamSelectLoop;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
@@ -103,6 +104,9 @@ final class TransportTest extends TestCase
         self::assertArrayHasKey('wifi_5ghz_weak', $presets);
         self::assertArrayHasKey('wifi_24ghz_weak', $presets);
         self::assertArrayHasKey('bluetooth_pan', $presets);
+        self::assertArrayHasKey('bluetooth_rfcomm', $presets);
+        self::assertSame(NetworkScope::Bluetooth, $presets['bluetooth_pan']->toLinkInfo()->networkScope);
+        self::assertSame(NetworkScope::Bluetooth, $presets['bluetooth_rfcomm']->toLinkInfo()->networkScope);
 
         $local = new LocalTransport(static fn (Frame $f): Frame => new Frame(['ok' => true], $f->payload));
         $sim = new SimImpairmentTransport($local, $presets['wifi_6e_6ghz_strong'], seed: 7, realSleep: false);
@@ -188,7 +192,31 @@ TXT;
         self::assertTrue($probe['upnp_igd_available']);
 
         self::assertFalse(BluetoothTransport::isSupportedOnHost(OsEnvironment::Wsl2, false));
+        self::assertTrue(BluetoothTransport::isSupportedOnHost(OsEnvironment::Android));
+        self::assertTrue(BluetoothTransport::isValidUuid(BluetoothTransport::RIGMESH_SPP_UUID));
+        self::assertFalse(BluetoothTransport::isValidUuid('not-a-uuid'));
+        self::assertSame('AA:BB:CC:DD:EE:FF', BluetoothTransport::normalizeMac('aa-bb-cc-dd-ee-ff'));
+        self::assertNull(BluetoothTransport::normalizeMac('zz:bb:cc:dd:ee:ff'));
+        self::assertSame('[REDACTED_MAC]', BluetoothTransport::redactMac('aa:bb:cc:dd:ee:ff'));
+        self::assertTrue(BluetoothTransport::isValidRfcommChannel(1));
+        self::assertTrue(BluetoothTransport::isValidRfcommChannel(30));
+        self::assertFalse(BluetoothTransport::isValidRfcommChannel(0));
+        self::assertFalse(BluetoothTransport::isValidRfcommChannel(31));
+
+        $winBt = BluetoothTransport::parseWindowsAdapterSummary(
+            "Name                         Status       LinkSpeed\r\nBluetooth Network Connection Up           3 Mbps\r\n"
+        );
+        self::assertTrue($winBt['bluetooth_pan_up']);
+        self::assertSame(3.0, $winBt['link_speed_mbps']);
+        self::assertSame(1, $winBt['adapter_count']);
+
+        $linuxBt = BluetoothTransport::parseLinuxBluetoothSysfs(['hci0', 'hci0:12'], ['eth0', 'bnep0']);
+        self::assertSame(1, $linuxBt['controller_count']);
+        self::assertSame(['bnep0'], $linuxBt['pan_interfaces']);
+        self::assertTrue($linuxBt['rfcomm_capable']);
+
         $btUnavailable = new BluetoothTransport(null, available: false, osEnv: OsEnvironment::Wsl2);
+        self::assertSame(NetworkScope::Bluetooth, $btUnavailable->linkInfo()->networkScope);
         $btErr = null;
         $btUnavailable->sendFrame(new Frame(['op' => 'ping']))->then(null, static function (\Throwable $e) use (&$btErr): void {
             $btErr = $e->getMessage();
