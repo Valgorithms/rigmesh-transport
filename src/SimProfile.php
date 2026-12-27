@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Valgorithms\Rigmesh\Transport;
 
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
 
@@ -39,6 +40,7 @@ final readonly class SimProfile
             provenance: Provenance::Simulated,
             osEnv: $osEnv,
             label: $this->name,
+            networkScope: $this->kind === 'bluetooth' ? NetworkScope::Bluetooth : NetworkScope::Lan,
         );
     }
 
@@ -59,6 +61,7 @@ final readonly class SimProfile
             'wifi_24ghz_strong' => new self('wifi_24ghz_strong', 9.0, 5.0, 144.0, 0.02, 80.0, 0.005, 'wifi', '2.4', '802.11n', 80),
             'wifi_24ghz_weak' => new self('wifi_24ghz_weak', 28.0, 18.0, 28.0, 0.10, 180.0, 0.05, 'wifi', '2.4', '802.11n', 24),
             'bluetooth_pan' => new self('bluetooth_pan', 24.0, 10.0, 2.1, 0.04, 120.0, 0.02, 'bluetooth', null, 'BT-PAN', 75),
+            'bluetooth_rfcomm' => new self('bluetooth_rfcomm', 28.0, 12.0, 1.5, 0.05, 140.0, 0.02, 'bluetooth', null, 'BT-RFCOMM', 70),
         ];
     }
 }
