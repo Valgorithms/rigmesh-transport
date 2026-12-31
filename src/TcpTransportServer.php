@@ -12,6 +12,7 @@ use React\Socket\SocketServer;
 use Throwable;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SecureSession;
 use Valgorithms\Rigmesh\Security\SessionHandshake;
@@ -26,6 +27,9 @@ final class TcpTransportServer
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
     private ?SocketServer $server = null;
+
+    /** @var array<int, ConnectionInterface> */
+    private array $connections = [];
 
     /** @var callable(Frame, string): (Frame|PromiseInterface<Frame>) */
     private $handler;
@@ -67,10 +71,21 @@ final class TcpTransportServer
             $this->server->close();
             $this->server = null;
         }
+        $active = $this->connections;
+        $this->connections = [];
+        foreach ($active as $conn) {
+            $conn->close();
+        }
     }
 
     private function handleConnection(ConnectionInterface $conn): void
     {
+        $connId = spl_object_id($conn);
+        $this->connections[$connId] = $conn;
+        $conn->on('close', function () use ($connId): void {
+            unset($this->connections[$connId]);
+        });
+
         $buffer = '';
         $handshake = new SessionHandshake($this->identity, $this->trustStore, isServer: true);
         /** @var SecureSession|null $session */
@@ -98,7 +113,10 @@ final class TcpTransportServer
                         $serverHello = $handshake->createHello();
                         $conn->write($this->codec->encode(new Frame(['op' => 'handshake_hello', ...$serverHello])));
                     } catch (Throwable $e) {
-                        $conn->end($this->codec->encode(new Frame(['op' => 'handshake_error', 'error' => $e->getMessage()])));
+                        $conn->end($this->codec->encode(new Frame([
+                            'op' => 'handshake_error',
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                        ])));
 
                         return;
                     }
@@ -137,7 +155,7 @@ final class TcpTransportServer
                         $conn->write($this->codec->encode(new Frame(['op' => 'aead'], $activeSession->encrypt($wire))));
                     },
                     function (Throwable $e) use ($conn, $activeSession, $reqId): void {
-                        $header = ['error' => $e->getMessage()];
+                        $header = ['error' => PrivacySanitizer::sanitizeString($e->getMessage())];
                         if ($reqId !== null) {
                             $header['req_id'] = $reqId;
                         }
