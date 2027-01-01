@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Valgorithms\Rigmesh\Transport;
 
 use React\Promise\PromiseInterface;
+use Throwable;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 
+use function React\Promise\reject;
 use function React\Promise\resolve;
 
 /**
@@ -20,7 +22,11 @@ final class FrameExchange
      */
     public static function invoke(callable $handler, Frame $frame): PromiseInterface
     {
-        $result = $handler($frame);
+        try {
+            $result = $handler($frame);
+        } catch (Throwable $e) {
+            return reject($e);
+        }
 
         return $result instanceof PromiseInterface ? $result : resolve($result);
     }

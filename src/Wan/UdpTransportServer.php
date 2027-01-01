@@ -11,6 +11,7 @@ use RuntimeException;
 use Throwable;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SecureSession;
 use Valgorithms\Rigmesh\Security\SessionHandshake;
@@ -41,6 +42,7 @@ final class UdpTransportServer
     public const int DEFAULT_SOCKET_BUFFER_BYTES = 4_194_304;
     public const int DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 90;
     public const int MAX_PACKETS_PER_TICK = 256;
+    public const int MAX_PROBE_PAYLOAD_BYTES = 64;
 
     private readonly LoopInterface $loop;
     private readonly FrameCodec $codec;
@@ -363,7 +365,9 @@ final class UdpTransportServer
         $type = ord($data[0]);
 
         if ($type === self::PKT_PROBE) {
-            $this->sendRaw(chr(self::PKT_PROBE_ACK) . substr($data, 1), $peerAddress);
+            if (strlen($data) <= 1 + self::MAX_PROBE_PAYLOAD_BYTES) {
+                $this->sendRaw(chr(self::PKT_PROBE_ACK) . substr($data, 1), $peerAddress);
+            }
 
             return;
         }
@@ -463,7 +467,7 @@ final class UdpTransportServer
 
                     return;
                 }
-                $header = ['error' => $e->getMessage()];
+                $header = ['error' => PrivacySanitizer::sanitizeString($e->getMessage())];
                 if ($reqId !== null) {
                     $header['req_id'] = $reqId;
                 }
@@ -501,7 +505,7 @@ final class UdpTransportServer
             ], JSON_THROW_ON_ERROR);
             $this->sendRaw(chr(self::PKT_HANDSHAKE) . $reply, $peerAddress);
         } catch (Throwable $e) {
-            $err = json_encode(['error' => $e->getMessage()], JSON_THROW_ON_ERROR);
+            $err = json_encode(['error' => PrivacySanitizer::sanitizeString($e->getMessage())], JSON_THROW_ON_ERROR);
             $this->sendRaw(chr(self::PKT_HANDSHAKE) . $err, $peerAddress);
         }
     }
